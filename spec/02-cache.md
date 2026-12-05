@@ -32,30 +32,29 @@ IRT 客户端 MUST 在编码 delta 之前完成调用方请求体 `Content-Encod
 
 服务端在还原 target、通过 `IRT-Result-Hash` 校验并确认资源限制之后，转发上游之前写入缓存。普通请求（无 `IRT-Delta`）同样在转发前写入。
 
-写入 MUST 先于转发。若 target 或缓存容量超过 2.7 节限制，服务端返返回 `413 limit`，MUST NOT 转发，也 MUST NOT 写入超出限制的条目。
+写入 MUST 先于转发。若 target 或缓存容量超过 2.7 节限制，服务端返回 `413`，MUST NOT 转发，也 MUST NOT 写入超出限制的条目。
 
 ## 2.4 失效
 
-以下情况服务端返回 `409`，并以 `IRT-Reject` 头说明原因：
+以下情况服务端返回 `409` 和 `IRT-Reject: no_base`：
 
-| `IRT-Reject` | 触发条件 | 含义 |
-|---|---|---|
-| `no_base` | 缓存条目过期、被淘汰、服务端重启或不在当前作用域 | base 不可用 |
-| `bad_delta` | `Content-Encoding` 损坏、delta 无法解码、`IRT-Result-Hash` 不匹配 | 客户端发来的 delta 有缺陷 |
+- 缓存条目过期、被淘汰、服务端重启或不在当前作用域；
+- `Content-Encoding` 损坏或 delta 无法解码；
+- 还原结果与 `IRT-Result-Hash` 不匹配。
 
-`409` 响应 MUST NOT 带 body。超过资源限制时返返回 `413` 和 `IRT-Reject: limit`；MUST NOT 把资源超限混入 `bad_delta`。
+客户端对三种情况执行相同动作，因此不区分原因。`409` 响应 MUST NOT 带 body。超过资源限制时返回 `413`，不携带 `IRT-Reject`。
 
-服务端 SHOULD 在日志中记录错误类别，但 MUST NOT 记录完整 body、凭据或 `IRT-Base` 之外的敏感元数据。
+服务端 SHOULD 在日志中记录具体原因（未命中、解码失败、哈希不匹配），但 MUST NOT 记录完整 body、凭据或 `IRT-Base` 之外的敏感元数据。
 
 ## 2.5 恢复与禁用
 
 客户端收到 `409` 后，只允许按 01-negotiation.md 第 1.6 节发送一次完整 target。服务端按 IRT 普通请求处理并写入缓存，下一轮恢复增量。
 
-`no_base` 重发后缓存已更新。`bad_delta` 表明客户端编码器或数据存在缺陷；客户端 SHOULD 在连续两次收到 `bad_delta` 后，对该会话禁用增量，直至一次完整请求成功并重置计数。
+客户端 SHOULD 在连续两次收到 `409` 后，对该会话禁用增量，直至一次完整请求成功并重置计数。
 
 ## 2.6 校验
 
-服务端还原 target 后 MUST 计算 `sha256(target)` 并与 `IRT-Result-Hash` 比对。不匹配时返回 `409 bad_delta`，MUST NOT 转发上游。
+服务端还原 target 后 MUST 计算 `sha256(target)` 并与 `IRT-Result-Hash` 比对。不匹配时返回 `409 no_base`，MUST NOT 转发上游。
 
 该校验覆盖缓存字节损坏、客户端编码器缺陷和传输损坏。校验发生在任何上游写入之前。
 
@@ -73,4 +72,4 @@ IRT 客户端 MUST 在编码 delta 之前完成调用方请求体 `Content-Encod
 - 每个作用域可占用的最大容量；
 - 解压和差分解码可使用的最大内存与 CPU 工作量。
 
-缓存键为 `(scope_id, content_hash)`，实现 MUST 能够在当前作用域内以 O(1) 或 O(log n) 定位条目。过期、淘汰、重启或作用域不匹配对客户端表现为 `409 no_base`。单个 target 超过单条目限制时表现为 `413 limit`。
+缓存键为 `(scope_id, content_hash)`，实现 MUST 能够在当前作用域内以 O(1) 或 O(log n) 定位条目。过期、淘汰、重启或作用域不匹配对客户端表现为 `409 no_base`。单个 target 超过单条目限制时返回 `413`。

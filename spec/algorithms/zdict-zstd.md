@@ -26,11 +26,11 @@ target = zstd_decompress(body, dictionary=base)
 
 实现 MUST 在创建 zstd 解码器前限制字典大小、解压输出大小、window size 和累计解码工作量。这些限制 MUST 能够在读取完整输出前生效。
 
-字典或输出超过限制时返返回 `413 limit`。格式错误、帧损坏或结果哈希不匹配时返返回 `409 bad_delta`。MUST NOT 把资源超限当作可继续重试的 `bad_delta`。
+字典或输出超过限制时返回 `413`。格式错误、帧损坏或结果哈希不匹配时返回 `409 no_base`。MUST NOT 把资源超限当作可继续重试的 `409`。
 
 ## 失败条件
 
-以下情况视为解码失败，服务端返回 `409 bad_delta`：
+以下情况视为解码失败，服务端返回 `409 no_base`：
 
 - body 不是恰好一个合法 zstd frame，或包含 skippable、拼接及尾随数据；
 - frame checksum 不为 `0`；

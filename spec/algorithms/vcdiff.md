@@ -41,7 +41,7 @@ VCDIFF 可以在很小的 delta 中请求大段 source/target 数据。实现 MU
 - 总解码工作量和最大执行时间；
 - source 引用允许访问的 base 范围。
 
-达到资源限制时返回 `413 limit`。格式错误、越界 source 引用或被禁止的特性返回 `409 bad_delta`。实现 MUST NOT 先把数据复制到内存，再依赖 `IRT-Result-Hash` 判断是否超限。
+达到资源限制时返回 `413`。格式错误、越界 source 引用或被禁止的特性返回 `409 no_base`。实现 MUST NOT 先把数据复制到内存，再依赖 `IRT-Result-Hash` 判断是否超限。
 
 ## 处理顺序
 
@@ -53,14 +53,14 @@ target = vcdiff_decode(body, source=base)
 
 ## 失败条件
 
-以下情况返回 `409 bad_delta`：
+以下情况返回 `409 no_base`：
 
 - body 不是合法 VCDIFF 帧；
 - VCDIFF 帧使用了被禁止的特性；
 - source 引用越过 base 范围；
 - 解码结果与 `IRT-Result-Hash` 不一致。
 
-输出大小或解码工作量超过实现限制时返回 `413 limit`。校验和输出限制发生在转发上游之前。
+输出大小或解码工作量超过实现限制时返回 `413`。校验和输出限制发生在转发上游之前。
 
 ## 编码端建议
 

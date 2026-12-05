@@ -21,11 +21,13 @@
 
 ## 1.3 能力声明
 
-客户端在每个请求上携带 `IRT-Accept-Delta`，包括不使用增量的普通请求。算法名区分大小写，公共算法名或 `x-` 私有算法名按偏好降序排列，逗号分隔，前后空白忽略；空值、重复项或非法名称返回 `400`。增量请求的 `IRT-Delta` MUST 出现在同一请求的 `IRT-Accept-Delta` 中。
+`IRT-Accept-Delta` 声明算法列表，语义随方向变化：请求头表示发送方可生成的算法，响应头表示发送方可解码的算法。算法名区分大小写，公共算法名或 `x-` 私有算法名按偏好降序排列，逗号分隔，前后空白忽略。
 
 ```
 IRT-Accept-Delta: vcdiff, zdict-zstd
 ```
+
+HTTP 承载中，增量请求只携带 `IRT-Delta`，不携带 `IRT-Accept-Delta`；服务端在 `415` 响应中以 `IRT-Accept-Delta` 返回可解码的算法列表，见 1.6 节。WebSocket 承载在握手请求和响应中各携带一次，见 04-ws-transport.md 第 4.1 节。
 
 服务端成功还原并转发增量请求时 MUST 在响应头 `IRT-Applied` 中返回本次实际采用的 `IRT-Delta` 值。该头适用于上游返回的任何 HTTP 状态；本地协议错误响应不携带。普通请求的响应不携带该头。
 
@@ -35,17 +37,17 @@ IRT-Applied: vcdiff
 
 ## 1.4 选择规则
 
-客户端按以下顺序选择：
+客户端按以下顺序选择算法：
 
-1. 本地有该会话的 base 缓存。
-2. 从 `IRT-Accept-Delta` 中取第一个未被服务端以 `415 algorithm` 拒绝的算法名；首次发送时取列表首项。
+1. 本地有该会话的 base 缓存，且该服务端未以 `415 algorithm` 拒绝过所选算法。
+2. 取本地算法列表中首个未被该服务端拒绝的算法。
 3. 编码 delta，按算法性质决定是否施加外层压缩。若编码并压缩后的字节数超过调用方原始请求 body 的 50%，放弃增量并发送完整 target。
 
-客户端对某个算法名收到 `415 algorithm` 后，将其从对该服务端和路径的可用集合中移除。当前调用方请求不尝试第二个增量算法，按 1.6 节改用一次完整 target。
+客户端对某个算法名收到 `415 algorithm` 后，按 1.6 节处理：服务端响应携带 `IRT-Accept-Delta` 且与客户端可用集合有交集时，改用交集中的算法重发一次增量；否则将其从对该服务端和路径的可用集合中移除，改用一次完整 target。
 
 第 3 步比较施加外层压缩之后的字节数。阈值 50% 为建议值，实现 MAY 调整，但 MUST NOT 发送大于完整 target 的 delta。
 
-服务端不根据 `IRT-Accept-Delta` 改写已经编码的 delta。该头声明客户端可生成的算法，用于诊断和后续选择。服务端收到增量请求后，先完成承载层压缩处理，再按 `IRT-Delta` 分派解码器。`IRT-Delta` 既不是公共注册值也不是已配置的私有值，或本实现不支持该值时，返回 `415 algorithm`。
+服务端收到增量请求后，先完成承载层压缩处理，再按 `IRT-Delta` 分派解码器。`IRT-Delta` 既不是公共注册值也不是已配置的私有值，或本实现不支持该值时，返回 `415 algorithm`，并在响应中携带 `IRT-Accept-Delta` 列出可解码的算法。
 
 ## 1.5 版本
 
@@ -63,15 +65,16 @@ WebSocket 服务端未选择 `irt.v1` 时，握手不构成 IRT 连接。版本�
 
 | 结果 | 第一次传输 | 第二次传输 |
 |---|---|---|
-| `409 no_base` / `409 bad_delta` | 增量请求 | 完整 target 的 IRT 普通请求 |
-| `415 algorithm` | 增量请求 | 记录该算法不受支持，发送完整 target 的 IRT 普通请求 |
+| `409 no_base` | 增量请求 | 完整 target 的 IRT 普通请求 |
+| `415 algorithm`，响应 `IRT-Accept-Delta` 与客户端可用集合有交集 | 增量请求 | 使用交集中的算法重发增量 |
+| `415 algorithm`，无交集或响应未携带列表 | 增量请求 | 记录该算法不受支持，发送完整 target 的 IRT 普通请求 |
 | `415 version` | HTTP IRT 请求 | 移除全部 `IRT-*` 头，发送普通 HTTP 请求 |
-| `413 limit` | 任意请求 | 不重试 |
+| `413` | 任意请求 | 不重试 |
 | `501` | HTTP IRT 请求 | 移除全部 `IRT-*` 头，发送普通 HTTP 请求 |
 
-HTTP 的 IRT 普通请求携带 `IRT-Version` 和 `IRT-Accept-Delta`，不携带 `IRT-Delta`、`IRT-Base`、`IRT-Result-Hash`，body 为完整 target。普通 HTTP 请求不携带任何 `IRT-*` 头。
+HTTP 的 IRT 普通请求携带 `IRT-Version`，不携带 `IRT-Delta`、`IRT-Base`、`IRT-Result-Hash`、`IRT-Accept-Delta`，body 为完整 target。普通 HTTP 请求不携带任何 `IRT-*` 头。
 
-WebSocket 的恢复请求复用原 `id`，只允许 `no_base`、`bad_delta` 和 `algorithm` 触发。恢复请求省略增量字段，携带完整 `body`；`algorithm` 恢复时 MUST 从未支持的算法集合中移除被拒算法。`limit` 终止请求，不进行恢复。
+WebSocket 的恢复请求复用原 `id`。`no_base` 恢复时省略增量字段，携带完整 `body`。`algorithm` 恢复时按上表处理。`413` 终止请求，不进行恢复。
 
 WebSocket 子协议协商失败发生在调用方请求传输之前，不消耗两次传输预算。客户端随后改用 HTTP 承载时，该 HTTP 传输是第一次传输。
 
