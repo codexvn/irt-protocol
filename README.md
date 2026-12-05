@@ -4,6 +4,8 @@ IRT 是 LLM 请求体增量传输协议。客户端将本轮请求体相对上�
 
 本仓库仅包含协议规范与一致性测试向量，不提供 SDK。实现方可用任意语言按规范自行实现。
 
+当前状态为 v1 草稿，语义和线格式尚未冻结。
+
 ## 规范
 
 | 文件 | 内容 |
@@ -29,9 +31,9 @@ IRT 是 LLM 请求体增量传输协议。客户端将本轮请求体相对上�
   Content-Encoding: zstd
   IRT-Base: sha256(base)                               校验 sha256(target)
   IRT-Result-Hash: sha256(target)                      通过 → 转发，写缓存
-  body: zstd(vcdiff(delta))                            失败 → 409
-  ◄────────────────────────────────────────────────── 2xx / 409
-  409 → 不携带 IRT- 增量头，全量重发
+  body: zstd(vcdiff(target, base))                     失败 → 409 / 413
+  ◄────────────────────────────────────────────── 2xx / 409 / 413
+  409 → 第二次请求发送完整 target；413 → 不重试
 ```
 
 ## 关键词
@@ -49,11 +51,13 @@ IRT 是 LLM 请求体增量传输协议。客户端将本轮请求体相对上�
 | OpenAI Responses | 7995 | 207 KiB | 51.4 KiB | 0.5 KiB |
 | Anthropic Messages | 20 | 181 KiB | 70.7 KiB | 3.8 KiB |
 
-中位数低两个数量级，均值只低约 14%。差距来自少数轮次：上下文压缩、工具结果替换这类变化让相邻两轮的 body 几乎没有共享内容，`zdict-zstd` 退化为全量传输，拉高了均值。
+中位数低两个数量级，均值只低约 14%。差距来自少数轮次：上下文压缩、工具结果替换这类变化让相邻两轮的 body 几乎没有共享内容，`zdict-zstd` 退化为全量传输，使均值上升。
 
 ### 构造向量
 
-`vectors/zdict-zstd.json` 的 13 条向量由 `zstandard` 0.25.0 压缩级别 3 产出，并由 zstd CLI 1.5.7 的 `--patch-from` 交叉解码验证。其中与 LLM 请求形态相关的三条：
+`vectors/vcdiff.json` 的 13 条向量由 xdelta3 3.1.1 以 `-S none -n -A` 生成，并由 `vcdiff-decoder` 0.2.0 交叉解码。`vectors/zdict-zstd.json` 的 13 条向量由 Python `zstandard` 0.25.0 压缩级别 3 生成，非空字典条目另由 zstd CLI 1.5.7 的 `--patch-from` 交叉解码。
+
+其中与 LLM 请求形态相关的三条：
 
 | 向量 | target | `zdict-zstd` | 占比 |
 |---|---|---|---|
@@ -62,6 +66,8 @@ IRT 是 LLM 请求体增量传输协议。客户端将本轮请求体相对上�
 | 中间插入一块 4 KiB 内容 | 20 KiB | 4.0 KiB | 20% |
 
 其余向量用于验证边界条件（空 body、单字节变化、头部字段长度变化等），不用于评估压缩比。其中头部字段长度变化一条：target 相对 base 整体偏移一个字节，`zdict-zstd` 仍只需 23 B。
+
+重新生成向量需要 xdelta3、zstd CLI、Python `zstandard` 和 `vcdiff-decoder`，运行 `python vectors/gen.py`。
 
 ### 小 body
 

@@ -5,6 +5,8 @@ Outputs one JSON file per scheme under this directory. Every vector carries
 base and target; schemes with a reference encoder in this script also carry
 `encoded`, the delta bytes an implementation must be able to decode.
 
+Requirements: xdelta3, zstd CLI, Python zstandard and vcdiff-decoder.
+
 Run:  python vectors/gen.py
 """
 
@@ -12,8 +14,10 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -71,7 +75,7 @@ def build_cases():
     ]
 
 
-def write(path: str, scheme: str, cases, encode=None) -> None:
+def write(path: str, scheme: str, cases, encode=None, reference_encoder=None, metadata=None) -> None:
     vectors = []
     for name, note, base, target in cases:
         v = {
@@ -86,7 +90,12 @@ def write(path: str, scheme: str, cases, encode=None) -> None:
             v["encoded"] = b64(delta)
             v["encoded_bytes"] = len(delta)
         vectors.append(v)
-    out = {"scheme": scheme, "format": 1, "vectors": vectors}
+    out = {"scheme": scheme, "format": 1}
+    if reference_encoder is not None:
+        out["reference_encoder"] = reference_encoder
+    if metadata:
+        out.update(metadata)
+    out["vectors"] = vectors
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -96,14 +105,80 @@ def write(path: str, scheme: str, cases, encode=None) -> None:
 def main() -> int:
     cases = build_cases()
 
-    write(os.path.join(HERE, "vcdiff.json"), "vcdiff", cases)
+    xdelta_cli = shutil.which("xdelta3")
+    if not xdelta_cli:
+        print("xdelta3 is required to generate vcdiff vectors", file=sys.stderr)
+        return 1
+
+    try:
+        from vcdiff_decoder import decode as vcdiff_decode_reference, parse_delta as vcdiff_parse_delta
+    except ImportError:
+        print("vcdiff-decoder is required to cross-check vcdiff vectors", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory() as td:
+        base_path = os.path.join(td, "base")
+        target_path = os.path.join(td, "target")
+        delta_path = os.path.join(td, "delta")
+        output_path = os.path.join(td, "output")
+
+        def vcdiff_encode(base: bytes, target: bytes) -> bytes:
+            with open(base_path, "wb") as f:
+                f.write(base)
+            with open(target_path, "wb") as f:
+                f.write(target)
+            result = subprocess.run(
+                [xdelta_cli, "-f", "-e", "-S", "none", "-n", "-A", "-s", base_path, target_path, delta_path],
+                capture_output=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"xdelta3 encode failed: {result.stderr.decode(errors='replace')}")
+            with open(delta_path, "rb") as f:
+                return f.read()
+
+        def vcdiff_decode(base: bytes, delta: bytes) -> bytes:
+            with open(base_path, "wb") as f:
+                f.write(base)
+            with open(delta_path, "wb") as f:
+                f.write(delta)
+            result = subprocess.run(
+                [xdelta_cli, "-d", "-f", "-s", base_path, delta_path, output_path],
+                capture_output=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"xdelta3 decode failed: {result.stderr.decode(errors='replace')}")
+            with open(output_path, "rb") as f:
+                return f.read()
+
+        for name, _, base, target in cases:
+            delta = vcdiff_encode(base, target)
+            if vcdiff_decode(base, delta) != target:
+                raise RuntimeError(f"xdelta3 round-trip failed: {name}")
+            if vcdiff_decode_reference(base, delta) != target:
+                raise RuntimeError(f"vcdiff-decoder cross-check failed: {name}")
+            parsed = vcdiff_parse_delta(delta)
+            if parsed.header.indicator != 0 or any(window.has_checksum for window in parsed.windows):
+                raise RuntimeError(f"vcdiff forbidden header or checksum feature: {name}")
+
+        write(
+            os.path.join(HERE, "vcdiff.json"),
+            "vcdiff",
+            cases,
+            encode=vcdiff_encode,
+            reference_encoder="xdelta3 3.1.1; -S none -n -A",
+            metadata={"validation_decoder": "vcdiff-decoder 0.2.0"},
+        )
 
     try:
         import zstandard as zstd
     except ImportError:
-        print("zstandard not installed; writing zdict-zstd vectors without `encoded`", file=sys.stderr)
-        write(os.path.join(HERE, "zdict-zstd.json"), "zdict-zstd", cases)
-        return 0
+        print("zstandard is required to generate zdict-zstd vectors", file=sys.stderr)
+        return 1
+
+    zstd_cli = shutil.which("zstd")
+    if not zstd_cli:
+        print("zstd CLI is required to cross-check zdict-zstd vectors", file=sys.stderr)
+        return 1
 
     def zdict_encode(base: bytes, target: bytes) -> bytes:
         d = zstd.ZstdCompressionDict(base, dict_type=zstd.DICT_TYPE_RAWCONTENT)
@@ -115,44 +190,46 @@ def main() -> int:
 
     # Self-check: every encoded vector must decode back to target.
     for name, _, base, target in cases:
-        assert zdict_decode(base, zdict_encode(base, target)) == target, name
+        encoded = zdict_encode(base, target)
+        assert zdict_decode(base, encoded) == target, name
+        params = zstd.get_frame_parameters(encoded)
+        if params.has_checksum or params.window_size > 128 * 1024 * 1024:
+            raise RuntimeError(f"zdict-zstd forbidden frame parameter: {name}")
 
-    write(os.path.join(HERE, "zdict-zstd.json"), "zdict-zstd", cases, encode=zdict_encode)
-
-    # Cross-implementation check against the zstd CLI, when available.
-    zstd_cli = shutil_which("zstd")
-    if zstd_cli:
-        import shutil  # noqa: F401
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as td:
-            bp, tp, dp, op = (os.path.join(td, n) for n in ("base", "target", "delta", "out"))
-            mismatches = []
-            for name, _, base, target in cases:
-                if not base:
-                    continue  # zstd CLI --patch-from needs a non-empty dictionary
-                with open(bp, "wb") as f:
-                    f.write(base)
-                with open(tp, "wb") as f:
-                    f.write(target)
-                with open(dp, "wb") as f:
-                    f.write(zdict_encode(base, target))
-                r = subprocess.run([zstd_cli, "-d", "-f", "--patch-from", bp, "-o", op, dp], capture_output=True)
-                if r.returncode != 0 or open(op, "rb").read() != target:
+    with tempfile.TemporaryDirectory() as td:
+        bp, tp, dp, op = (os.path.join(td, n) for n in ("base", "target", "delta", "out"))
+        mismatches = []
+        for name, _, base, target in cases:
+            if not base:
+                continue  # zstd CLI --patch-from needs a non-empty dictionary
+            with open(bp, "wb") as f:
+                f.write(base)
+            with open(tp, "wb") as f:
+                f.write(target)
+            with open(dp, "wb") as f:
+                f.write(zdict_encode(base, target))
+            r = subprocess.run([zstd_cli, "-d", "-f", "--patch-from", bp, "-o", op, dp], capture_output=True)
+            if r.returncode != 0:
+                mismatches.append(name)
+                continue
+            with open(op, "rb") as f:
+                if f.read() != target:
                     mismatches.append(name)
-            if mismatches:
-                print(f"zstd CLI cross-check FAILED for: {mismatches}", file=sys.stderr)
-                return 1
-            print(f"zstd CLI cross-check OK ({zstd_cli})")
-    else:
-        print("zstd CLI not found; skipped cross-implementation check", file=sys.stderr)
+        if mismatches:
+            print(f"zstd CLI cross-check FAILED for: {mismatches}", file=sys.stderr)
+            return 1
+        print(f"zstd CLI cross-check OK ({zstd_cli})")
+
+    write(
+        os.path.join(HERE, "zdict-zstd.json"),
+        "zdict-zstd",
+        cases,
+        encode=zdict_encode,
+        reference_encoder="python-zstandard 0.25.0 level=3; zstd CLI 1.5.7 cross-check for non-empty base",
+        metadata={"validation_decoder": "zstd CLI 1.5.7 for non-empty base"},
+    )
     return 0
 
-
-def shutil_which(name: str):
-    import shutil
-
-    return shutil.which(name)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 {
   "scheme": "zdict-zstd",
   "format": 1,
+  "reference_encoder": "python-zstandard 0.25.0 level=3; zstd CLI 1.5.7 cross-check for non-empty base",
+  "validation_decoder": "zstd CLI 1.5.7 for non-empty base",
   "vectors": [
     {
       "name": "identical",
